@@ -1,17 +1,17 @@
+import base64
 import logging
 import os
+import re
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
-from flask import (Flask, jsonify, request, send_file,
-                   send_from_directory, Response, stream_with_context)
+from flask import (Flask, after_this_request, jsonify, request, send_file,
+                   send_from_directory)
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
-
-# --- ADDED SUPABASE IMPORTS ---
 from supabase import create_client, Client
 
 logging.basicConfig(level=logging.INFO)
@@ -40,16 +40,12 @@ if SUPABASE_URL and SUPABASE_KEY:
         log.info("Supabase connected successfully.")
     except Exception as e:
         log.error(f"Failed to connect to Supabase: {e}")
-else:
-    log.warning("Supabase credentials missing. Database logging disabled.")
 
 def find_ffmpeg():
     env = os.environ.get("FFMPEG_LOCATION")
-    if env:
-        return env
+    if env: return env
     found = shutil.which("ffmpeg")
-    if found:
-        return found
+    if found: return found
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
@@ -68,10 +64,8 @@ def validate_url(raw):
     return parsed.geturl()
 
 def validate_quality(raw):
-    if raw == "audio":
-        return raw
-    if raw and raw.isdigit() and 100 <= int(raw) <= 4320:
-        return raw
+    if raw == "audio": return raw
+    if raw and raw.isdigit() and 100 <= int(raw) <= 4320: return raw
     raise ValueError("Invalid quality selected.")
 
 def build_format(quality):
@@ -82,8 +76,39 @@ def build_format(quality):
         return f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/best[height<={h}][ext=mp4]/best[height<={h}]"
     return f"best[height<={h}][ext=mp4]/best[height<={h}]"
 
+def cookie_file():
+    raw = os.environ.get("YT_COOKIES_B64")
+    if raw:
+        try:
+            content = base64.b64decode(raw.strip()).decode("utf-8")
+        except Exception:
+            return None
+    else:
+        content = os.environ.get("YT_COOKIES")
+    if not content: return None
+    content = content.replace("\r\n", "\n").replace("\\n", "\n").strip()
+    if not content.startswith("# Netscape HTTP Cookie File"):
+        content = "# Netscape HTTP Cookie File\n" + content
+    path = WORK_DIR / "cookies.txt"
+    path.write_text(content + "\n")
+    os.chmod(path, 0o600)
+    return str(path)
+
 def base_opts():
-    return {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20}
+    opts = {
+        "quiet": True, 
+        "no_warnings": True, 
+        "noplaylist": True, 
+        "socket_timeout": 20,
+        # Force a mobile/tv client to bypass web bot checks
+        "extractor_args": {"youtube": ["player_client=mweb,tv,web_safari"]},
+        # Pretend to be a real browser
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    cookies = cookie_file()
+    if cookies:
+        opts["cookiefile"] = cookies
+    return opts
 
 @app.after_request
 def add_headers(resp):
@@ -98,8 +123,7 @@ def index():
 
 @app.route("/api/info", methods=["POST", "OPTIONS"])
 def get_info():
-    if request.method == "OPTIONS":
-        return "", 204
+    if request.method == "OPTIONS": return "", 204
     data = request.get_json(silent=True) or {}
     try:
         url = validate_url(data.get("url"))
@@ -161,7 +185,6 @@ def download():
 
     title = "".join(c for c in (info.get("title") or "video") if c not in '\\/:*?"<>|').strip() or "video"
 
-    # --- LOG TO SUPABASE ---
     if supabase:
         try:
             supabase.table("downloads").insert({
@@ -169,23 +192,15 @@ def download():
                 "title": title,
                 "quality": quality
             }).execute()
-            log.info("Saved download log to Supabase")
         except Exception as e:
-            log.error(f"Failed to log to Supabase: {e}")
-            
-    # Use Stream to prevent Vercel memory limits
-    def generate():
-        with open(file_path, 'rb') as f:
-            while chunk := f.read(1024 * 1024):
-                yield chunk
+            log.error(f"Supabase log failed: {e}")
 
-    return Response(
-        stream_with_context(generate()),
-        headers={
-            "Content-Disposition": f'attachment; filename="{title}{file_path.suffix}"',
-            "Content-Type": "video/mp4" if not quality == "audio" else "audio/mpeg"
-        }
-    )
+    @after_this_request
+    def cleanup(response):
+        shutil.rmtree(job_dir, ignore_errors=True)
+        return response
+
+    return send_file(file_path, as_attachment=True, download_name=f"{title}{file_path.suffix}")
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
